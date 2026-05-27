@@ -7,6 +7,10 @@
 #include <numeric>
 #include <stdexcept>
 #include <cinttypes>
+#if defined(__ANDROID__)
+#include <atomic>
+#include <mutex>
+#endif
 
 #include "nfd.h"
 
@@ -63,6 +67,11 @@
 #endif
 
 #include "../../lib/rt64/src/contrib/stb/stb_image.h"
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <jni.h>
+#endif
 
 const std::string version_string = "0.7.3";
 
@@ -181,7 +190,7 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
     bool choose_kazooie_icon = (rand() % 2 == 0);
     HICON new_icon = LoadIcon(GetModuleHandle(NULL), choose_kazooie_icon ? MAKEINTRESOURCE(APP_ICON_K) : MAKEINTRESOURCE(APP_ICON_B));
     SendMessage(wmInfo.info.win.window, WM_SETICON, ICON_SMALL2, (LPARAM)(new_icon));
-#elif defined(__linux__)
+#elif defined(__gnu_linux__)
     SetImageAsIcon("icons/app.png", window);
 #endif
 
@@ -203,6 +212,10 @@ void update_gfx(void*) {
 
 static SDL_AudioCVT audio_convert;
 static SDL_AudioDeviceID audio_device = 0;
+#if defined(__ANDROID__)
+static std::atomic_bool android_app_audio_active{true};
+static std::mutex android_audio_device_mutex;
+#endif
 
 // Samples per channel per second.
 static uint32_t sample_rate = 48000;
@@ -220,7 +233,55 @@ static uint32_t discarded_output_frames;
 
 constexpr uint32_t bytes_per_frame = input_channels * sizeof(float);
 
+SDL_AudioSpec make_audio_spec(uint32_t freq) {
+    return SDL_AudioSpec{
+        .freq = static_cast<int>(freq),
+        .format = AUDIO_F32,
+        .channels = static_cast<Uint8>(output_channels),
+        .silence = 0, // calculated
+#if defined(__ANDROID__)
+        // Android's AudioTrack backend is prone to underrun/static with the tiny desktop buffer.
+        .samples = 0x800,
+#else
+        .samples = 0x100, // Fairly small sample count to reduce the latency of internal buffering
+#endif
+        .padding = 0, // unused
+        .size = 0, // calculated
+        .callback = nullptr,
+        .userdata = nullptr
+    };
+}
+
+#if defined(__ANDROID__)
+SDL_AudioDeviceID open_android_audio_device_locked(uint32_t freq, const char* context) {
+    SDL_AudioSpec spec_desired = make_audio_spec(freq);
+    SDL_AudioDeviceID device = SDL_OpenAudioDevice(nullptr, false, &spec_desired, nullptr, 0);
+    if (device == 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "BMHeroRecomp", "Error %s Android audio device: %s", context, SDL_GetError());
+    }
+    return device;
+}
+
+void close_android_audio_device_locked() {
+    if (audio_device != 0) {
+        SDL_PauseAudioDevice(audio_device, 1);
+        SDL_ClearQueuedAudio(audio_device);
+        SDL_CloseAudioDevice(audio_device);
+        audio_device = 0;
+    }
+}
+#endif
+
 void queue_samples(int16_t* audio_data, size_t sample_count) {
+#if defined(__ANDROID__)
+    if (!android_app_audio_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard audio_lock{android_audio_device_mutex};
+    if (audio_device == 0) {
+        return;
+    }
+#endif
     // Buffer for holding the output of swapping the audio channels. This is reused across
     // calls to reduce runtime allocations.
     static std::vector<float> swap_buffer;
@@ -270,7 +331,14 @@ void queue_samples(int16_t* audio_data, size_t sample_count) {
 
     // Prevent audio latency from building up by skipping samples in incoming audio when too many samples are already queued.
     // Skip samples based on how many microseconds of samples are queued already.
-    uint32_t skip_factor = cur_queued_microseconds / 100000;
+#if defined(__ANDROID__)
+    // Avoid destructive catch-up during normal Android scheduling spikes; the old 100 ms
+    // threshold can decimate chunks and sound like crackle/static.
+    constexpr uint64_t queue_skip_threshold_microseconds = 500000;
+#else
+    constexpr uint64_t queue_skip_threshold_microseconds = 100000;
+#endif
+    uint32_t skip_factor = cur_queued_microseconds / queue_skip_threshold_microseconds;
     if (skip_factor != 0) {
         uint32_t skip_ratio = 1 << skip_factor;
         num_bytes_to_queue /= skip_ratio;
@@ -286,7 +354,18 @@ void queue_samples(int16_t* audio_data, size_t sample_count) {
 }
 
 size_t get_frames_remaining() {
+#if defined(__ANDROID__)
+    if (!android_app_audio_active.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    std::lock_guard audio_lock{android_audio_device_mutex};
+    if (audio_device == 0) {
+        return 0;
+    }
+    constexpr float buffer_offset_frames = 2.0f;
+#else
     constexpr float buffer_offset_frames = 1.0f;
+#endif
     // Get the number of remaining buffered audio bytes.
     uint64_t buffered_byte_count = SDL_GetQueuedAudioSize(audio_device);
 
@@ -321,25 +400,23 @@ void update_audio_converter() {
 }
 
 void set_frequency(uint32_t freq) {
+#if defined(__ANDROID__)
+    std::lock_guard audio_lock{android_audio_device_mutex};
+#endif
     sample_rate = freq;
     
     update_audio_converter();
 }
 
 bool reset_audio(uint32_t output_freq) {
-    SDL_AudioSpec spec_desired{
-        .freq = (int)output_freq,
-        .format = AUDIO_F32,
-        .channels = (Uint8)output_channels,
-        .silence = 0, // calculated
-        .samples = 0x100, // Fairly small sample count to reduce the latency of internal buffering
-        .padding = 0, // unused
-        .size = 0, // calculated
-        .callback = nullptr,
-        .userdata = nullptr
-    };
-
+#if defined(__ANDROID__)
+    std::lock_guard audio_lock{android_audio_device_mutex};
+    close_android_audio_device_locked();
+    audio_device = open_android_audio_device_locked(output_freq, "opening");
+#else
+    SDL_AudioSpec spec_desired = make_audio_spec(output_freq);
     audio_device = SDL_OpenAudioDevice(nullptr, false, &spec_desired, nullptr, 0);
+#endif
     if (audio_device == 0) {
         std::string audio_error = std::string("No audio device could be found. Please make sure an audio device is available.\nError opening audio device: ") + std::string(SDL_GetError());
         recompui::message_box(audio_error.c_str());
@@ -820,3 +897,39 @@ int main(int argc, char** argv) {
 
     return EXIT_SUCCESS;
 }
+
+#if defined(__ANDROID__)
+extern "C" void plume_set_android_surface_ready(int ready);
+
+extern "C" __attribute__((visibility("default"))) void Java_io_github_bmherorecomp_BMHeroSDLActivity_nativeSetAndroidSurfaceReady(JNIEnv*, jclass, jboolean ready) {
+    plume_set_android_surface_ready(ready == JNI_TRUE ? 1 : 0);
+}
+
+extern "C" __attribute__((visibility("default"))) void Java_io_github_bmherorecomp_BMHeroSDLActivity_nativeSetAppAudioActive(JNIEnv*, jclass, jboolean active) {
+    const bool should_be_active = active == JNI_TRUE;
+    android_app_audio_active.store(should_be_active, std::memory_order_release);
+    ultramodern::set_app_paused(!should_be_active);
+
+    {
+        std::lock_guard audio_lock{android_audio_device_mutex};
+        if (should_be_active) {
+            if (audio_device == 0) {
+                audio_device = open_android_audio_device_locked(output_sample_rate, "reopening");
+            }
+            if (audio_device != 0) {
+                SDL_ClearQueuedAudio(audio_device);
+                SDL_PauseAudioDevice(audio_device, 0);
+            }
+        }
+        else {
+            close_android_audio_device_locked();
+        }
+    }
+
+    __android_log_print(ANDROID_LOG_INFO, "BMHeroRecomp", "Android app active=%s", should_be_active ? "true" : "false");
+}
+
+extern "C" int SDL_main(int argc, char** argv) {
+    return main(argc, argv);
+}
+#endif

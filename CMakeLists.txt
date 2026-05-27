@@ -29,6 +29,38 @@ if (CMAKE_SYSTEM_NAME MATCHES "Linux")
     option(RECOMP_FLATPAK "Configure the build for Flatpak compatibility." OFF)
 endif()
 
+if (CMAKE_SYSTEM_NAME MATCHES "Android")
+    option(BMHERO_ANDROID_SHELL_ONLY "Build only a minimal Android native shell that does not require generated game sources." OFF)
+    option(BMHERO_ANDROID_RENDERER_STUB "Use a no-op renderer context for Android probe builds." OFF)
+    option(BMHERO_ANDROID_SDL_LIFECYCLE_PROBE "Build an SDLActivity-driven Android lifecycle probe instead of the full runtime." OFF)
+    option(BMHERO_ANDROID_RUNTIME_APK "Build the real Android runtime as SDLActivity libmain.so." ON)
+    option(BMHERO_ANDROID_DEV_FULL_APK "Enable dev-only behavior for local Android APKs with bundled ROM assets." OFF)
+else()
+    option(BMHERO_ANDROID_SHELL_ONLY "Build only a minimal Android native shell that does not require generated game sources." OFF)
+    option(BMHERO_ANDROID_RENDERER_STUB "Use a no-op renderer context for Android probe builds." OFF)
+    option(BMHERO_ANDROID_SDL_LIFECYCLE_PROBE "Build an SDLActivity-driven Android lifecycle probe instead of the full runtime." OFF)
+    option(BMHERO_ANDROID_RUNTIME_APK "Build the real Android runtime as SDLActivity libmain.so." OFF)
+    option(BMHERO_ANDROID_DEV_FULL_APK "Enable dev-only behavior for local Android APKs with bundled ROM assets." OFF)
+endif()
+
+if (BMHERO_ANDROID_SHELL_ONLY)
+    if (NOT CMAKE_SYSTEM_NAME MATCHES "Android")
+        message(FATAL_ERROR "BMHERO_ANDROID_SHELL_ONLY is only supported for Android builds.")
+    endif()
+
+    find_package(SDL2 REQUIRED CONFIG)
+
+    if (BMHERO_ANDROID_SDL_LIFECYCLE_PROBE)
+        add_library(main SHARED
+            ${CMAKE_SOURCE_DIR}/src/android/sdl_lifecycle_probe.cpp
+        )
+        target_link_libraries(main PRIVATE SDL2::SDL2 android log)
+        return()
+    endif()
+
+    message(FATAL_ERROR "BMHERO_ANDROID_SHELL_ONLY requires BMHERO_ANDROID_SDL_LIFECYCLE_PROBE for now.")
+endif()
+
 # Avoid warning about DOWNLOAD_EXTRACT_TIMESTAMP in CMake 3.24:
 if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.24.0")
     cmake_policy(SET CMP0135 NEW)
@@ -136,8 +168,18 @@ add_custom_command(OUTPUT
                    DEPENDS ${CMAKE_SOURCE_DIR}/patches/patches.elf
 )
 
-# Main executable
-add_executable(BMHeroRecompiled)
+# Main executable / Android SDLActivity shared library.
+if (CMAKE_SYSTEM_NAME MATCHES "Android" AND BMHERO_ANDROID_RUNTIME_APK)
+    add_library(main SHARED)
+    set(BMHERO_RECOMP_TARGET main)
+    target_compile_definitions(main PRIVATE BMHERO_ANDROID_RUNTIME_APK=1)
+    if (BMHERO_ANDROID_DEV_FULL_APK)
+        target_compile_definitions(main PRIVATE BMHERO_ANDROID_DEV_FULL_APK=1)
+    endif()
+else()
+    add_executable(BMHeroRecompiled)
+    set(BMHERO_RECOMP_TARGET BMHeroRecompiled)
+endif()
 
 set (SOURCES
     ${CMAKE_SOURCE_DIR}/src/main/launcher_animation.cpp
@@ -156,7 +198,7 @@ set (SOURCES
     ${CMAKE_SOURCE_DIR}/rsp/n_aspMain.cpp
 )
 
-target_include_directories(BMHeroRecompiled PRIVATE
+target_include_directories(${BMHERO_RECOMP_TARGET} PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/N64Recomp/include
     ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/thirdparty/sse2neon
@@ -180,16 +222,16 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/icon_bytes.c ${CMAKE_CURRE
     DEPENDS ${CMAKE_SOURCE_DIR}/icons/app.png
 )
 
-target_sources(BMHeroRecompiled PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/icon_bytes.c)
+target_sources(${BMHERO_RECOMP_TARGET} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/icon_bytes.c)
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
-    target_compile_options(BMHeroRecompiled PRIVATE
+    target_compile_options(${BMHERO_RECOMP_TARGET} PRIVATE
         -march=nehalem
         -fno-strict-aliasing
         -fms-extensions
     )
 else()
-    target_compile_options(BMHeroRecompiled PRIVATE
+    target_compile_options(${BMHERO_RECOMP_TARGET} PRIVATE
         -fno-strict-aliasing
         -fms-extensions
     )
@@ -197,11 +239,11 @@ endif()
 
 if (MSVC)
     # Disable identical code folding, since this breaks mod function patching as multiple functions can get merged into one.
-    target_link_options(BMHeroRecompiled PRIVATE /OPT:NOICF)
+    target_link_options(${BMHERO_RECOMP_TARGET} PRIVATE /OPT:NOICF)
 elseif (APPLE)
     # Use a wrapper around ld64 that respects segprot's `max_prot` value in order
     # to make our executable memory writable (required for mod function patching)
-    target_link_options(BMHeroRecompiled PRIVATE
+    target_link_options(${BMHERO_RECOMP_TARGET} PRIVATE
         "-fuse-ld=${CMAKE_SOURCE_DIR}/.github/macos/ld64"
     )
 endif()
@@ -221,10 +263,10 @@ if (WIN32)
         URL https://github.com/libsdl-org/SDL/releases/download/release-${SDL2_VERSION}/SDL2-devel-${SDL2_VERSION}-VC.zip
     )
     FetchContent_MakeAvailable(sdl2)
-    target_include_directories(BMHeroRecompiled PRIVATE
+    target_include_directories(${BMHERO_RECOMP_TARGET} PRIVATE
         ${sdl2_SOURCE_DIR}/include
     )
-    target_link_directories(BMHeroRecompiled PRIVATE
+    target_link_directories(${BMHERO_RECOMP_TARGET} PRIVATE
         ${sdl2_SOURCE_DIR}/lib/x64
     )
 
@@ -245,19 +287,19 @@ if (WIN32)
             LINK_FLAGS_MINSIZEREL "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup"
     )
 
-    target_sources(BMHeroRecompiled PRIVATE ${CMAKE_SOURCE_DIR}/icons/app.rc)
-    target_link_libraries(BMHeroRecompiled PRIVATE SDL2 Winmm.lib)
+    target_sources(${BMHERO_RECOMP_TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/icons/app.rc)
+    target_link_libraries(${BMHERO_RECOMP_TARGET} PRIVATE SDL2 Winmm.lib)
 endif()
 
 if (APPLE)
     find_package(SDL2 REQUIRED)
-    target_include_directories(BMHeroRecompiled PRIVATE ${SDL2_INCLUDE_DIRS})
+    target_include_directories(${BMHERO_RECOMP_TARGET} PRIVATE ${SDL2_INCLUDE_DIRS})
 
     set(CMAKE_THREAD_PREFER_PTHREAD TRUE)
     set(THREADS_PREFER_PTHREAD_FLAG TRUE)
     find_package(Threads REQUIRED)
 
-    target_link_libraries(BMHeroRecompiled PRIVATE ${CMAKE_DL_LIBS} Threads::Threads SDL2::SDL2)
+    target_link_libraries(${BMHERO_RECOMP_TARGET} PRIVATE ${CMAKE_DL_LIBS} Threads::Threads SDL2::SDL2)
 
     include(${CMAKE_SOURCE_DIR}/.github/macos/apple_bundle.cmake)
 endif()
@@ -272,15 +314,15 @@ if (CMAKE_SYSTEM_NAME MATCHES "Linux")
     message(STATUS "SDL2_FOUND = ${SDL2_FOUND}")
     message(STATUS "SDL2_INCLUDE_DIRS = ${SDL2_INCLUDE_DIRS}")
 
-    target_include_directories(BMHeroRecompiled PRIVATE ${SDL2_INCLUDE_DIRS})
+    target_include_directories(${BMHERO_RECOMP_TARGET} PRIVATE ${SDL2_INCLUDE_DIRS})
 
     message(STATUS "X11_FOUND = ${X11_FOUND}")
     message(STATUS "X11_Xrandr_FOUND = ${X11_Xrandr_FOUND}")
     message(STATUS "X11_INCLUDE_DIR = ${X11_INCLUDE_DIR}")
     message(STATUS "X11_LIBRARIES = ${X11_LIBRARIES}")
 
-    target_include_directories(BMHeroRecompiled PRIVATE ${X11_INCLUDE_DIR} ${X11_Xrandr_INCLUDE_PATH})
-    target_link_libraries(BMHeroRecompiled PRIVATE ${X11_LIBRARIES} ${X11_Xrandr_LIB})
+    target_include_directories(${BMHERO_RECOMP_TARGET} PRIVATE ${X11_INCLUDE_DIR} ${X11_Xrandr_INCLUDE_PATH})
+    target_link_libraries(${BMHERO_RECOMP_TARGET} PRIVATE ${X11_LIBRARIES} ${X11_Xrandr_LIB})
 
     find_package(Freetype REQUIRED)
 
@@ -289,13 +331,23 @@ if (CMAKE_SYSTEM_NAME MATCHES "Linux")
     message(STATUS "FREETYPE_LIBRARIES = ${FREETYPE_LIBRARIES}")
 
     include_directories(${FREETYPE_LIBRARIES})
-    target_link_libraries(BMHeroRecompiled PRIVATE ${FREETYPE_LIBRARIES} SDL2::SDL2)
+    target_link_libraries(${BMHERO_RECOMP_TARGET} PRIVATE ${FREETYPE_LIBRARIES} SDL2::SDL2)
 
     set(CMAKE_THREAD_PREFER_PTHREAD TRUE)
     set(THREADS_PREFER_PTHREAD_FLAG TRUE)
     find_package(Threads REQUIRED)
 
-    target_link_libraries(BMHeroRecompiled PRIVATE "-latomic -static-libstdc++" ${CMAKE_DL_LIBS} Threads::Threads)
+    target_link_libraries(${BMHERO_RECOMP_TARGET} PRIVATE "-latomic -static-libstdc++" ${CMAKE_DL_LIBS} Threads::Threads)
+endif()
+
+if (CMAKE_SYSTEM_NAME MATCHES "Android")
+    find_package(SDL2 REQUIRED CONFIG)
+    find_package(Freetype REQUIRED)
+
+    add_compile_definitions("PLUME_SDL_VULKAN_ENABLED")
+    add_compile_definitions("RT64_SDL_WINDOW_VULKAN")
+
+    target_link_libraries(${BMHERO_RECOMP_TARGET} PRIVATE SDL2::SDL2 Freetype::Freetype android log vulkan atomic)
 endif()
 
 # TODO fix the rt64 CMake script so that this doesn't need to be duplicated here
@@ -316,13 +368,13 @@ else()
     if (APPLE)
         # Apple's binary is universal, so it'll work on both x86_64 and arm64
         set (DXC "DYLD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/lib/arm64" "${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/bin/arm64/dxc-macos")
-        if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+        if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
             set(SPIRVCROSS "DYLD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/spirv-cross/lib/x64" "${PROJECT_SOURCE_DIR}/lib/rt64//src/contrib/spirv-cross/bin/x64/spirv-cross")
         else()
             set(SPIRVCROSS "DYLD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/spirv-cross/lib/arm64" "${PROJECT_SOURCE_DIR}/lib/rt64//src/contrib/spirv-cross/bin/x64/spirv-cross")
         endif()
     else()
-        if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+        if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
             set (DXC "LD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/lib/x64" "${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/bin/x64/dxc-linux")
         else()
             set (DXC "LD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/lib/arm64" "${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/bin/arm64/dxc-linux")
@@ -335,7 +387,7 @@ set(RECOMP_FRONTEND_RT64_PATH ${CMAKE_SOURCE_DIR}/lib/rt64)
 
 add_subdirectory(${CMAKE_SOURCE_DIR}/lib/RecompFrontend)
 
-target_link_libraries(BMHeroRecompiled PRIVATE
+target_link_libraries(${BMHERO_RECOMP_TARGET} PRIVATE
     PatchesLib
     RecompiledFuncs
     recompui
@@ -365,8 +417,8 @@ foreach(NRM_FILE ${NRM_FILES})
     list(APPEND GENERATED_NRM_SOURCES ${OUT_C})
 endforeach()
 
-target_sources(BMHeroRecompiled PRIVATE ${GENERATED_NRM_SOURCES})
+target_sources(${BMHERO_RECOMP_TARGET} PRIVATE ${GENERATED_NRM_SOURCES})
 
-target_sources(BMHeroRecompiled PRIVATE ${SOURCES})
+target_sources(${BMHERO_RECOMP_TARGET} PRIVATE ${SOURCES})
 
-set_property(TARGET BMHeroRecompiled PROPERTY VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_property(TARGET ${BMHERO_RECOMP_TARGET} PROPERTY VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

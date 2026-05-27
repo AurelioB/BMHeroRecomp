@@ -1,0 +1,129 @@
+plugins {
+    id 'com.android.application'
+}
+
+final String homeDir = System.getenv('HOME') ?: System.getProperty('user.home')
+final String androidSdk = System.getenv('ANDROID_HOME') ?: "${homeDir}/Android/Sdk"
+final String androidNdk = System.getenv('ANDROID_NDK_HOME') ?: "${androidSdk}/ndk/28.2.13676358"
+final String sdl2Prefix = System.getenv('BMHERO_ANDROID_SDL2_PREFIX') ?: "${homeDir}/Android/prefixes/SDL2-2.32.10-android-arm64"
+final String freetypePrefix = System.getenv('BMHERO_ANDROID_FREETYPE_PREFIX') ?: "${homeDir}/Android/prefixes/freetype-2.13.3-android-arm64"
+final boolean bmheroProbe = (project.findProperty('bmheroProbe') ?: 'false').toString().toBoolean()
+// Backwards-compatible alias: the old -PbmheroDevFull=true mode meant "full runtime plus bundled dev ROMs".
+final boolean bmheroBundleDevRoms = (project.findProperty('bmheroBundleDevRoms') ?: project.findProperty('bmheroDevFull') ?: 'false').toString().toBoolean()
+final boolean bmheroRuntimeApk = !bmheroProbe
+final boolean bmheroNativeOptimized = (project.findProperty('bmheroNativeOptimized') ?: (bmheroRuntimeApk ? 'true' : 'false')).toString().toBoolean()
+final File generatedJniLibsDir = layout.buildDirectory.dir('generated/jniLibs').get().asFile
+final File generatedProgramAssetsDir = layout.buildDirectory.dir('generated/programAssets').get().asFile
+final File generatedDevRomAssetsDir = layout.buildDirectory.dir('generated/devRomAssets').get().asFile
+
+android {
+    namespace 'io.github.bmherorecomp'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'io.github.bmherorecomp'
+        minSdk 24
+        targetSdk 36
+        versionCode 1
+        versionName bmheroProbe ? '0.1.0-android-sdl-probe' : (bmheroBundleDevRoms ? '0.1.0-android-dev-roms' : '0.1.0-android-runtime')
+
+        externalNativeBuild {
+            cmake {
+                abiFilters 'arm64-v8a'
+                arguments \
+                    "-DANDROID_PLATFORM=android-24", \
+                    "-DSDL2_DIR=${sdl2Prefix}/lib/cmake/SDL2", \
+                    "-DCMAKE_PREFIX_PATH=${sdl2Prefix};${freetypePrefix}", \
+                    "-DFREETYPE_LIBRARY=${freetypePrefix}/lib/libfreetype.a", \
+                    "-DFREETYPE_INCLUDE_DIRS=${freetypePrefix}/include/freetype2", \
+                    "-DZSTD_BUILD_PROGRAMS=OFF", \
+                    "-DZSTD_BUILD_TESTS=OFF", \
+                    "-DZSTD_BUILD_DICTBUILDER=OFF", \
+                    "-DPATCHES_C_COMPILER=/usr/bin/clang-19", \
+                    "-DPATCHES_LD=/usr/bin/ld.lld-19", \
+                    "-DBMHERO_ANDROID_SHELL_ONLY=${bmheroProbe ? 'ON' : 'OFF'}", \
+                    "-DBMHERO_ANDROID_RENDERER_STUB=${bmheroProbe ? 'ON' : 'OFF'}", \
+                    "-DBMHERO_ANDROID_SDL_LIFECYCLE_PROBE=${bmheroProbe ? 'ON' : 'OFF'}", \
+                    "-DBMHERO_ANDROID_RUNTIME_APK=${bmheroRuntimeApk ? 'ON' : 'OFF'}", \
+                    "-DBMHERO_ANDROID_DEV_FULL_APK=${bmheroBundleDevRoms ? 'ON' : 'OFF'}"
+                if (bmheroNativeOptimized) {
+                    // Android's Gradle Debug variant drives CMake with CMAKE_BUILD_TYPE=Debug,
+                    // which otherwise gives Clang no optimization flags. The full game is CPU
+                    // heavy enough that an -O0 native build is not representative for perf testing.
+                    cFlags '-O2', '-g', '-DNDEBUG'
+                    cppFlags '-O2', '-g', '-DNDEBUG'
+                }
+            }
+        }
+    }
+
+    ndkVersion '28.2.13676358'
+
+    externalNativeBuild {
+        cmake {
+            path file('../../CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs = [generatedJniLibsDir]
+            if (bmheroRuntimeApk) {
+                assets.srcDirs = bmheroBundleDevRoms ? [generatedProgramAssetsDir, generatedDevRomAssetsDir] : [generatedProgramAssetsDir]
+            }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+}
+
+tasks.register('copySdl2JniLib', Copy) {
+    from("${sdl2Prefix}/lib/libSDL2.so")
+    into(new File(generatedJniLibsDir, 'arm64-v8a'))
+}
+
+if (bmheroRuntimeApk) {
+    tasks.register('copyProgramAssets', Copy) {
+        doFirst {
+            delete generatedProgramAssetsDir
+        }
+        from('../../assets') {
+            into('program/assets')
+        }
+        from('../../recompcontrollerdb.txt') {
+            into('program')
+        }
+        into(generatedProgramAssetsDir)
+    }
+}
+
+if (bmheroBundleDevRoms) {
+    tasks.register('copyDevRomAssets', Copy) {
+        doFirst {
+            delete generatedDevRomAssetsDir
+        }
+        // Local/dev-only input. Do not commit ROMs and do not enable this for distributable APKs.
+        // Keep the source filename aligned with the repo's generator configs, but package it
+        // under a stable NTSC-U name that BMHeroSDLActivity can auto-select.
+        from('../../bmhero.z64') {
+            into('program/dev-roms')
+            rename { 'bmhero.us.z64' }
+        }
+        into(generatedDevRomAssetsDir)
+    }
+}
+
+tasks.named('preBuild') {
+    dependsOn tasks.named('copySdl2JniLib')
+    if (bmheroRuntimeApk) {
+        dependsOn tasks.named('copyProgramAssets')
+    }
+    if (bmheroBundleDevRoms) {
+        dependsOn tasks.named('copyDevRomAssets')
+    }
+}

@@ -596,8 +596,19 @@ RECOMP_PATCH s32 func_8000EEE8(Gfx** gfx, UnkStruct_F280_1* arg1, s32 arg2, s32 
                 spA0 += 1;
                 break;
             case 6:
-                //recomp_printf("case 6\n");
+                // Bomb explosion / hilite billboard. This effect inherits too much of the
+                // previous model's render state on Android: with Z-buffer comparison left on,
+                // the upper part of the vertical explosion billboard is rejected against the
+                // ground depth and only the bottom/root remains visible.
                 D_8004A390 = TRUE;
+                s32 debugObj = ((taggedID >= 0) && (taggedID < 207)) ? taggedID : 0;
+                recomp_printf("[bmhero] explosion case6 obj=%d model=%d pos=(%d,%d,%d) scale=%d\n",
+                    taggedID, arg5,
+                    (s32)gObjects[debugObj].Pos.x, (s32)gObjects[debugObj].Pos.y, (s32)gObjects[debugObj].Pos.z,
+                    (s32)(spEC[arg5].u.unk4_as_f * 100.0f));
+                gDPPipeSync(dlist++);
+                gSPClearGeometryMode(dlist++, G_ZBUFFER);
+                gDPSetRenderMode(dlist++, G_RM_AA_XLU_SURF, G_RM_AA_XLU_SURF2);
                 gDPSetTextureLUT(dlist++, G_TT_NONE);
                 gSPSetGeometryMode(dlist++, G_TEXTURE_GEN);
                 gSPTexture(dlist++, 0x07C0, 0x07C0, 0, G_TX_RENDERTILE, G_ON);
@@ -619,6 +630,7 @@ RECOMP_PATCH s32 func_8000EEE8(Gfx** gfx, UnkStruct_F280_1* arg1, s32 arg2, s32 
                 if (D_8004A390) {
                     gSPClearGeometryMode(dlist++, G_TEXTURE_GEN);
                     gSPTexture(dlist++, 0, 0, 0, G_TX_RENDERTILE, G_OFF);
+                    gSPSetGeometryMode(dlist++, G_ZBUFFER);
                     D_8004A390 = FALSE;
                 } else if (D_8004A394) {
                     gSPClearGeometryMode(dlist++, G_TEXTURE_GEN);
@@ -1555,7 +1567,18 @@ RECOMP_PATCH void func_8001C384(s32 objID, s32 arg1) {
     tagged = 1;
     //recomp_printf("[func_8001C384] tagging misc with 0x%08X, 0x%08X (OBJ ID: 0x%08X) (0x%08X)\n", objID, arg1, gObjects[objID].objID, 0x4000 + (objID * 0x100) + (arg1 * 0x10));
     taggedID = 0x4000 + (objID * 0x100) + (arg1 * 0x10);
+    if ((objID >= 6) && (objID < 14) && (gObjects[objID].objID >= 0xF) && (gObjects[objID].objID <= 0x14)) {
+        recomp_printf("[bmhero] tempfx draw obj=%d arg=%d objID=0x%X model=%d pos=(%d,%d,%d)\n",
+            objID, arg1, gObjects[objID].objID, sp2C,
+            (s32)gObjects[objID].Pos.x, (s32)gObjects[objID].Pos.y, (s32)gObjects[objID].Pos.z);
+        gDPPipeSync(gMasterDisplayList++);
+        gSPClearGeometryMode(gMasterDisplayList++, G_ZBUFFER);
+        gDPSetRenderMode(gMasterDisplayList++, G_RM_AA_XLU_SURF, G_RM_AA_XLU_SURF2);
+    }
     D_8016E3A4 = func_8000FD9C(D_80165290[sp2C].modelTag, &gMasterDisplayList, (void*)sp28, sp28, sp28, sp28, D_8016E3A4);
+    if ((objID >= 6) && (objID < 14) && (gObjects[objID].objID >= 0xF) && (gObjects[objID].objID <= 0x14)) {
+        gSPSetGeometryMode(gMasterDisplayList++, G_ZBUFFER);
+    }
     tagged = 0;
 }
 

@@ -71,6 +71,24 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <jni.h>
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_bmherorecomp_BMHeroSDLActivity_nativeOnRomSelected(JNIEnv* env, jclass, jstring path_string) {
+    if (path_string == nullptr) {
+        recompui::file::complete_android_file_dialog(false, {});
+        return;
+    }
+
+    const char* path_chars = env->GetStringUTFChars(path_string, nullptr);
+    if (path_chars == nullptr) {
+        recompui::file::complete_android_file_dialog(false, {});
+        return;
+    }
+
+    std::filesystem::path path{path_chars};
+    env->ReleaseStringUTFChars(path_string, path_chars);
+    recompui::file::complete_android_file_dialog(true, path);
+}
 #endif
 
 const std::string version_string = "0.7.3";
